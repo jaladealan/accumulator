@@ -6,6 +6,7 @@ import asyncio
 import math
 from datetime import datetime, timezone
 from typing import Optional
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,11 +18,11 @@ from models import (
 )
 from odds import LEAGUES, fetch_league_fixtures, build_markets, _extract_all_outcomes, _match_team
 
-load_dotenv()
+load_dotenv(Path(__file__).parent / ".env")
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-ODDS_API_KEY      = os.getenv("ODDS_API_KEY", "")
-FRONTEND_ORIGIN   = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 FRONTEND_ORIGIN_2 = os.getenv("FRONTEND_ORIGIN_2", "")
 
 app = FastAPI(title="Accumulator Builder API", version="1.0.0")
@@ -38,14 +39,12 @@ app.add_middleware(
 ai_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY else None
 
 # ── In-memory cache ────────────────────────────────────────────────────────────
-_fixtures_cache: dict[str, dict] = {}   # league_key → {matches, raw_games, fetched_at}
+_fixtures_cache: dict[str, dict] = {}  # league_key → {matches, raw_games, fetched_at}
 _odds_timestamp: Optional[datetime] = None
-
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _id_for(league: str, home: str, away: str) -> str:
     return f"{league}:{home.lower().replace(' ','')}:{away.lower().replace(' ','')}"
-
 
 def _parse_date(iso: Optional[str]) -> str:
     if not iso:
@@ -56,7 +55,6 @@ def _parse_date(iso: Optional[str]) -> str:
     except Exception:
         return iso[:10]
 
-
 # ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/api/health")
 async def health():
@@ -66,7 +64,6 @@ async def health():
         "odds_configured": bool(ODDS_API_KEY),
         "odds_updated": _odds_timestamp.isoformat() if _odds_timestamp else None,
     }
-
 
 @app.get("/api/fixtures", response_model=list[Match])
 async def get_fixtures(
@@ -120,7 +117,6 @@ async def get_fixtures(
     _odds_timestamp = datetime.now(timezone.utc)
     return matches
 
-
 @app.get("/api/markets/{match_id}", response_model=MatchMarkets)
 async def get_markets(
     match_id: str,
@@ -156,7 +152,6 @@ async def get_markets(
 
     return MatchMarkets(match_id=match_id, markets=markets)
 
-
 @app.post("/api/odds/refresh")
 async def refresh_odds(leagues: str = Query(default=",".join(LEAGUES.keys()))):
     """Re-fetch odds for specified leagues in parallel."""
@@ -175,7 +170,6 @@ async def refresh_odds(leagues: str = Query(default=",".join(LEAGUES.keys()))):
     await asyncio.gather(*[refresh_one(lk) for lk in league_keys])
     _odds_timestamp = datetime.now(timezone.utc)
     return {"refreshed": _odds_timestamp.isoformat(), "leagues": league_keys}
-
 
 @app.post("/api/analyze/match")
 async def analyze_match(req: AnalyzeRequest):
@@ -201,7 +195,7 @@ Rate your confidence in this specific selection landing. Consider:
 - The inherent uncertainty in football outcomes
 
 Respond ONLY with JSON, no markdown, no extra text:
-{{"rating": <integer 40-90>, "level": "hi"|"md"|"lo", "reason": "<max 12 words specific to this selection>"}}
+{{"rating": <int>, "level": "hi"|"md"|"lo", "reason": "<string>"}}
 
 level: hi>=70, md=50-69, lo<50"""
 
@@ -221,7 +215,6 @@ level: hi>=70, md=50-69, lo<50"""
         }
     except Exception as e:
         raise HTTPException(500, f"AI error: {str(e)}")
-
 
 @app.post("/api/analyze/accumulator")
 async def analyze_accumulator(req: AnalyzeAccuRequest):
@@ -267,18 +260,17 @@ Be direct and specific. No generic football clichés."""
     except Exception as e:
         raise HTTPException(500, f"AI error: {str(e)}")
 
-
 @app.post("/api/kelly")
 async def kelly_criterion(req: KellyRequest):
     """
     Fractional Kelly criterion stake sizing.
     """
-    b = req.odds - 1          # net odds (profit per unit staked)
+    b = req.odds - 1  # net odds (profit per unit staked)
     p = req.model_prob
     q = 1 - p
     kelly_full = (b * p - q) / b
     kelly_frac = kelly_full * req.fraction
-    kelly_frac = max(0.0, min(0.25, kelly_frac))   # cap at 25% bankroll
+    kelly_frac = max(0.0, min(0.25, kelly_frac))  # cap at 25% bankroll
     suggested_stake = round(kelly_frac * req.bankroll, 2)
     return {
         "full_kelly_pct": round(kelly_full * 100, 2),
