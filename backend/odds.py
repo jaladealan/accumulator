@@ -4,9 +4,12 @@ Combines live bookmaker odds with Poisson model probabilities.
 """
 import httpx
 import re
+import logging
 from typing import Optional
 from models import Match, Market, Outcome, MatchMarkets
 from poisson import PoissonModel, lambdas_from_strength, lambdas_from_h2h_odds, fair_odds, edge_pct
+
+logger = logging.getLogger(__name__)
 
 LEAGUES = {
     "EPL": {"label": "Premier League", "sport": "soccer_epl"},
@@ -19,7 +22,10 @@ LEAGUES = {
 
 ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 REGIONS = "uk,eu"
-MARKETS = "h2h,btts,totals,spreads"
+
+# FIX: btts is NOT valid on the bulk /odds endpoint. Use h2h + totals + spreads.
+# BTTS will still display via the Poisson model fallback.
+MARKETS = "h2h,totals,spreads"
 
 
 def _norm(s: str) -> str:
@@ -32,7 +38,6 @@ def _match_team(api_name: str, local_name: str) -> bool:
         return True
     if a in b or b in a:
         return True
-    # First meaningful word
     aw = re.split(r"[^a-z]", a)[0]
     bw = re.split(r"[^a-z]", b)[0]
     return len(aw) > 3 and aw == bw
@@ -48,12 +53,19 @@ async def fetch_league_fixtures(sport_key: str, api_key: str) -> list[dict]:
     }
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.get(url, params=params)
+
+        # ADDED: Log non-200s so Vercel logs show the real error
+        if r.status_code != 200:
+            logger.error(
+                f"Odds API error for {sport_key}: {r.status_code} — {r.text[:300]}"
+            )
+
         if r.status_code == 401:
             raise ValueError("Invalid odds API key")
         if r.status_code == 422:
-            raise ValueError("Odds API quota exceeded")
+            raise ValueError(f"Odds API 422 — likely invalid market or quota exceeded: {r.text[:200]}")
         if r.status_code == 429:
-            raise ValueError("Odds API rate limited — wait a moment")
+            raise ValueError("Odds API rate limited")
         r.raise_for_status()
         return r.json()
 
@@ -117,7 +129,7 @@ def _extract_all_outcomes(game: dict) -> dict[str, list[dict]]:
 
 def build_markets(
     match: Match,
-    live_outcomes: dict[str, list[dict]],  # from _extract_all_outcomes
+    live_outcomes: dict[str, list[dict]],
     home_str: float = 60,
     away_str: float = 60,
 ) -> list[Market]:
@@ -182,7 +194,7 @@ def build_markets(
         make_outcome("Away win", pm.p_away, "h2h", "awaywin"),
     ]))
 
-    # ── BTTS ──────────────────────────────────────────────────────────────────
+    # ── BTTS (model-only on bulk endpoint, but keep the market) ────────────────
     markets.append(Market(key="btts", label="BTTS", outcomes=[
         make_outcome("BTTS yes", pm.p_btts_yes, "btts", "bttsyes"),
         make_outcome("BTTS no", pm.p_btts_no, "btts", "bttsno"),

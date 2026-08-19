@@ -4,6 +4,7 @@ Accumulator Builder — FastAPI backend
 import os
 import asyncio
 import math
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 from pathlib import Path
@@ -18,6 +19,9 @@ from models import (
 )
 from odds import LEAGUES, fetch_league_fixtures, build_markets, _extract_all_outcomes, _match_team
 
+logger = logging.getLogger(__name__)
+
+# FIX: Load .env from the same directory as this file, not CWD
 load_dotenv(Path(__file__).parent / ".env")
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
@@ -92,7 +96,7 @@ async def get_fixtures(
             }
             return lk, games
         except Exception as e:
-            # Return existing cache if available
+            logger.error(f"Failed to fetch {lk}: {e}")
             if lk in _fixtures_cache:
                 return lk, _fixtures_cache[lk]["games"]
             return lk, []
@@ -165,7 +169,7 @@ async def refresh_odds(leagues: str = Query(default=",".join(LEAGUES.keys()))):
             games = await fetch_league_fixtures(meta["sport"], ODDS_API_KEY)
             _fixtures_cache[lk] = {"games": games, "fetched_at": datetime.now(timezone.utc)}
         except Exception as e:
-            pass  # keep existing cache
+            logger.error(f"Refresh failed for {lk}: {e}")
 
     await asyncio.gather(*[refresh_one(lk) for lk in league_keys])
     _odds_timestamp = datetime.now(timezone.utc)

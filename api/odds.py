@@ -4,23 +4,28 @@ Combines live bookmaker odds with Poisson model probabilities.
 """
 import httpx
 import re
+import logging
 from typing import Optional
 from models import Match, Market, Outcome, MatchMarkets
 from poisson import PoissonModel, lambdas_from_strength, lambdas_from_h2h_odds, fair_odds, edge_pct
 
+logger = logging.getLogger(__name__)
 
 LEAGUES = {
-    "EPL":        {"label": "Premier League",   "sport": "soccer_epl"},
-    "LaLiga":     {"label": "La Liga",          "sport": "soccer_spain_la_liga"},
-    "Bundesliga": {"label": "Bundesliga",        "sport": "soccer_germany_bundesliga"},
-    "SerieA":     {"label": "Serie A",           "sport": "soccer_italy_serie_a"},
-    "Ligue1":     {"label": "Ligue 1",           "sport": "soccer_france_ligue_one"},
-    "UCL":        {"label": "Champions League",  "sport": "soccer_uefa_champs_league"},
+    "EPL": {"label": "Premier League", "sport": "soccer_epl"},
+    "LaLiga": {"label": "La Liga", "sport": "soccer_spain_la_liga"},
+    "Bundesliga": {"label": "Bundesliga", "sport": "soccer_germany_bundesliga"},
+    "SerieA": {"label": "Serie A", "sport": "soccer_italy_serie_a"},
+    "Ligue1": {"label": "Ligue 1", "sport": "soccer_france_ligue_one"},
+    "UCL": {"label": "Champions League", "sport": "soccer_uefa_champs_league"},
 }
 
 ODDS_API_BASE = "https://api.the-odds-api.com/v4"
 REGIONS = "uk,eu"
-MARKETS = "h2h,btts,totals,spreads"
+
+# FIX: btts is NOT valid on the bulk /odds endpoint. Use h2h + totals + spreads.
+# BTTS will still display via the Poisson model fallback.
+MARKETS = "h2h,totals,spreads"
 
 
 def _norm(s: str) -> str:
@@ -33,7 +38,6 @@ def _match_team(api_name: str, local_name: str) -> bool:
         return True
     if a in b or b in a:
         return True
-    # First meaningful word
     aw = re.split(r"[^a-z]", a)[0]
     bw = re.split(r"[^a-z]", b)[0]
     return len(aw) > 3 and aw == bw
@@ -49,22 +53,31 @@ async def fetch_league_fixtures(sport_key: str, api_key: str) -> list[dict]:
     }
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.get(url, params=params)
+
+        # ADDED: Log non-200s so Vercel logs show the real error
+        if r.status_code != 200:
+            logger.error(
+                f"Odds API error for {sport_key}: {r.status_code} — {r.text[:300]}"
+            )
+
         if r.status_code == 401:
             raise ValueError("Invalid odds API key")
         if r.status_code == 422:
-            raise ValueError("Odds API quota exceeded")
+            raise ValueError(f"Odds API 422 — likely invalid market or quota exceeded: {r.text[:200]}")
         if r.status_code == 429:
-            raise ValueError("Odds API rate limited — wait a moment")
+            raise ValueError("Odds API rate limited")
         r.raise_for_status()
         return r.json()
 
 
 def _best_price(outcomes: list[dict], label_norm: str) -> Optional[tuple[float, str]]:
     """Find best (highest) price for a label across all entries."""
+    # FIX: Normalize the lookup key too so spaces/dots/signs don't break matching
+    target = _norm(label_norm)
     best_price = 0.0
     best_bk = ""
     for o in outcomes:
-        if _norm(o.get("label", "")) == label_norm and o["price"] > best_price:
+        if _norm(o.get("label", "")) == target and o["price"] > best_price:
             best_price = o["price"]
             best_bk = o.get("bookmaker", "")
     return (best_price, best_bk) if best_price > 0 else None
@@ -116,7 +129,7 @@ def _extract_all_outcomes(game: dict) -> dict[str, list[dict]]:
 
 def build_markets(
     match: Match,
-    live_outcomes: dict[str, list[dict]],  # from _extract_all_outcomes
+    live_outcomes: dict[str, list[dict]],
     home_str: float = 60,
     away_str: float = 60,
 ) -> list[Market]:
@@ -177,14 +190,14 @@ def build_markets(
     # ── Result ────────────────────────────────────────────────────────────────
     markets.append(Market(key="result", label="Result", outcomes=[
         make_outcome("Home win", pm.p_home, "h2h", "homewin"),
-        make_outcome("Draw",     pm.p_draw, "h2h", "draw"),
+        make_outcome("Draw", pm.p_draw, "h2h", "draw"),
         make_outcome("Away win", pm.p_away, "h2h", "awaywin"),
     ]))
 
-    # ── BTTS ──────────────────────────────────────────────────────────────────
+    # ── BTTS (model-only on bulk endpoint, but keep the market) ────────────────
     markets.append(Market(key="btts", label="BTTS", outcomes=[
         make_outcome("BTTS yes", pm.p_btts_yes, "btts", "bttsyes"),
-        make_outcome("BTTS no",  pm.p_btts_no,  "btts", "bttsno"),
+        make_outcome("BTTS no", pm.p_btts_no, "btts", "bttsno"),
     ]))
 
     # ── Goals ─────────────────────────────────────────────────────────────────
@@ -193,7 +206,7 @@ def build_markets(
     for line in goal_lines:
         label_norm_over = f"over{line}"
         label_norm_under = f"under{line}"
-        goals_outcomes.append(make_outcome(f"Over {line}",  pm.p_over(line),  "totals", label_norm_over))
+        goals_outcomes.append(make_outcome(f"Over {line}", pm.p_over(line), "totals", label_norm_over))
         goals_outcomes.append(make_outcome(f"Under {line}", pm.p_under(line), "totals", label_norm_under))
     markets.append(Market(key="goals", label="Goals", outcomes=goals_outcomes))
 
@@ -216,25 +229,26 @@ def build_markets(
         return 1 - sp_poisson.cdf(int(line), lam)
 
     markets.append(Market(key="corners", label="Corners", outcomes=[
-        Outcome(label="Over 10",  odds=fair_odds(p_over_line(avg_corners, 10)),  model_odds=fair_odds(p_over_line(avg_corners, 10)),  model_prob=round(p_over_line(avg_corners, 10), 4),  implied_prob=round(1/fair_odds(p_over_line(avg_corners, 10)), 4), is_live=False),
+        Outcome(label="Over 10", odds=fair_odds(p_over_line(avg_corners, 10)), model_odds=fair_odds(p_over_line(avg_corners, 10)), model_prob=round(p_over_line(avg_corners, 10), 4), implied_prob=round(1/fair_odds(p_over_line(avg_corners, 10)), 4), is_live=False),
         Outcome(label="Under 10", odds=fair_odds(1-p_over_line(avg_corners, 10)), model_odds=fair_odds(1-p_over_line(avg_corners, 10)), model_prob=round(1-p_over_line(avg_corners, 10), 4), implied_prob=round(1/fair_odds(1-p_over_line(avg_corners, 10)), 4), is_live=False),
-        Outcome(label="Over 11",  odds=fair_odds(p_over_line(avg_corners, 11)),  model_odds=fair_odds(p_over_line(avg_corners, 11)),  model_prob=round(p_over_line(avg_corners, 11), 4),  implied_prob=round(1/fair_odds(p_over_line(avg_corners, 11)), 4), is_live=False),
+        Outcome(label="Over 11", odds=fair_odds(p_over_line(avg_corners, 11)), model_odds=fair_odds(p_over_line(avg_corners, 11)), model_prob=round(p_over_line(avg_corners, 11), 4), implied_prob=round(1/fair_odds(p_over_line(avg_corners, 11)), 4), is_live=False),
         Outcome(label="Under 11", odds=fair_odds(1-p_over_line(avg_corners, 11)), model_odds=fair_odds(1-p_over_line(avg_corners, 11)), model_prob=round(1-p_over_line(avg_corners, 11), 4), implied_prob=round(1/fair_odds(1-p_over_line(avg_corners, 11)), 4), is_live=False),
     ]))
     markets.append(Market(key="offsides", label="Offsides", outcomes=[
-        Outcome(label="Over 3",  odds=fair_odds(p_over_line(avg_offsides, 3)),   model_odds=fair_odds(p_over_line(avg_offsides, 3)),   model_prob=round(p_over_line(avg_offsides, 3), 4),  implied_prob=round(1/fair_odds(p_over_line(avg_offsides, 3)), 4),  is_live=False),
+        Outcome(label="Over 3", odds=fair_odds(p_over_line(avg_offsides, 3)), model_odds=fair_odds(p_over_line(avg_offsides, 3)), model_prob=round(p_over_line(avg_offsides, 3), 4), implied_prob=round(1/fair_odds(p_over_line(avg_offsides, 3)), 4), is_live=False),
         Outcome(label="Under 3", odds=fair_odds(1-p_over_line(avg_offsides, 3)), model_odds=fair_odds(1-p_over_line(avg_offsides, 3)), model_prob=round(1-p_over_line(avg_offsides, 3), 4), implied_prob=round(1/fair_odds(1-p_over_line(avg_offsides, 3)), 4), is_live=False),
     ]))
 
     # ── Combos (correlated — use joint Poisson) ───────────────────────────────
     markets.append(Market(key="combos", label="Combos", outcomes=[
-        make_outcome("Home or draw",  pm.p_home + pm.p_draw,    "h2h", "homewin", correlated=True, corr_note="Double chance — negatively correlated with away win"),
-        make_outcome("Away or draw",  pm.p_away + pm.p_draw,    "h2h", "awaywin", correlated=True, corr_note="Double chance — negatively correlated with home win"),
-        Outcome(label="Home + O2.5",  odds=fair_odds(pm.p_home_and_over(2.5)), model_odds=fair_odds(pm.p_home_and_over(2.5)),  model_prob=round(pm.p_home_and_over(2.5), 4),  implied_prob=round(pm.p_home_and_over(2.5), 4), is_live=False, correlated=True, corr_note="Mild positive correlation — home wins tend to have more goals"),
-        Outcome(label="Away + O2.5",  odds=fair_odds(pm.p_away_and_over(2.5)), model_odds=fair_odds(pm.p_away_and_over(2.5)),  model_prob=round(pm.p_away_and_over(2.5), 4),  implied_prob=round(pm.p_away_and_over(2.5), 4), is_live=False, correlated=True, corr_note="Mild positive correlation"),
-        Outcome(label="Home + BTTS",  odds=fair_odds(pm.p_home_and_btts()),    model_odds=fair_odds(pm.p_home_and_btts()),     model_prob=round(pm.p_home_and_btts(), 4),     implied_prob=round(pm.p_home_and_btts(), 4),    is_live=False, correlated=True, corr_note="Mild positive correlation"),
-        Outcome(label="Away + BTTS",  odds=fair_odds(pm.p_away_and_btts()),    model_odds=fair_odds(pm.p_away_and_btts()),     model_prob=round(pm.p_away_and_btts(), 4),     implied_prob=round(pm.p_away_and_btts(), 4),    is_live=False, correlated=True, corr_note="Mild positive correlation"),
-        Outcome(label="Draw + U2.5",  odds=fair_odds(pm.p_draw_and_under(2.5)), model_odds=fair_odds(pm.p_draw_and_under(2.5)), model_prob=round(pm.p_draw_and_under(2.5), 4), implied_prob=round(pm.p_draw_and_under(2.5), 4), is_live=False, correlated=True, corr_note="Strong positive correlation — draws are low-scoring games"),
+        make_outcome("Home or draw", pm.p_home + pm.p_draw, "h2h", "homewin", correlated=True, corr_note="Double chance — negatively correlated with away win"),
+        make_outcome("Away or draw", pm.p_away + pm.p_draw, "h2h", "awaywin", correlated=True, corr_note="Double chance — negatively correlated with home win"),
+        Outcome(label="Home + O2.5", odds=fair_odds(pm.p_home_and_over(2.5)), model_odds=fair_odds(pm.p_home_and_over(2.5)), model_prob=round(pm.p_home_and_over(2.5), 4), implied_prob=round(pm.p_home_and_over(2.5), 4), is_live=False, correlated=True, corr_note="Mild positive correlation — home wins tend to have more goals"),
+        Outcome(label="Away + O2.5", odds=fair_odds(pm.p_away_and_over(2.5)), model_odds=fair_odds(pm.p_away_and_over(2.5)), model_prob=round(pm.p_away_and_over(2.5), 4), implied_prob=round(pm.p_away_and_over(2.5), 4), is_live=False, correlated=True, corr_note="Mild positive correlation"),
+        Outcome(label="Home + BTTS", odds=fair_odds(pm.p_home_and_btts()), model_odds=fair_odds(pm.p_home_and_btts()), model_prob=round(pm.p_home_and_btts(), 4), implied_prob=round(pm.p_home_and_btts(), 4), is_live=False, correlated=True, corr_note="Mild positive correlation"),
+        Outcome(label="Away + BTTS", odds=fair_odds(pm.p_away_and_btts()), model_odds=fair_odds(pm.p_away_and_btts()), model_prob=round(pm.p_away_and_btts(), 4), implied_prob=round(pm.p_away_and_btts(), 4), is_live=False, correlated=True, corr_note="Mild positive correlation"),
+        Outcome(label="Draw + U2.5", odds=fair_odds(pm.p_draw_and_under(2.5)), model_odds=fair_odds(pm.p_draw_and_under(2.5)), model_prob=round(pm.p_draw_and_under(2.5), 4), implied_prob=round(pm.p_draw_and_under(2.5), 4), is_live=False, correlated=True, corr_note="Strong positive correlation — draws are low-scoring games"),
     ]))
 
     return markets
+        
