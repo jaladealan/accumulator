@@ -12,6 +12,9 @@ dist
 dist-ssr
 *.local
 
+backend/dc_fits_cache.json
+backend/__pycache__/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

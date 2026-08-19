@@ -32,12 +32,52 @@ def _poisson_pmf(lam: float, k: int) -> float:
     return poisson.pmf(k, lam)
 
 
-def score_matrix(home_lam: float, away_lam: float) -> np.ndarray:
-    """Returns MAX_GOALS x MAX_GOALS matrix of P(home=i, away=j)."""
+def _dc_tau(i: int, j: int, home_lam: float, away_lam: float, rho: float) -> float:
+    """
+    Dixon-Coles low-score correction factor.
+    Adjusts the independence assumption for the 0-0/1-0/0-1/1-1 cells,
+    where empirically home wins are slightly under-counted and draws
+    slightly over/under-counted vs. plain independent Poisson.
+    rho is typically in [-0.15, 0] for football; -0.10 is a common
+    default when it hasn't been fit from historical data.
+    """
+    if i == 0 and j == 0:
+        return 1 - (home_lam * away_lam * rho)
+    elif i == 0 and j == 1:
+        return 1 + (home_lam * rho)
+    elif i == 1 and j == 0:
+        return 1 + (away_lam * rho)
+    elif i == 1 and j == 1:
+        return 1 - rho
+    return 1.0
+
+
+def score_matrix(home_lam: float, away_lam: float, rho: float = -0.10) -> np.ndarray:
+    """
+    Returns MAX_GOALS x MAX_GOALS matrix of P(home=i, away=j).
+
+    Uses the Dixon-Coles correction (tau) on top of independent Poisson
+    for the low-scoring cells (0-0, 1-0, 0-1, 1-1), where two teams'
+    goalscoring is empirically not quite independent — mainly because
+    a team already leading tends to sit back, suppressing further
+    scoring more than plain Poisson predicts.
+
+    rho=0 recovers plain independent Poisson (old behaviour).
+    Without fitted historical data we use rho=-0.10, a commonly cited
+    league-average value from the original Dixon-Coles (1997) paper —
+    NOT fit to these specific teams, so treat it as a rough correction
+    rather than a calibrated parameter.
+    """
     m = np.zeros((MAX_GOALS + 1, MAX_GOALS + 1))
     for i in range(MAX_GOALS + 1):
         for j in range(MAX_GOALS + 1):
-            m[i, j] = _poisson_pmf(home_lam, i) * _poisson_pmf(away_lam, j)
+            base = _poisson_pmf(home_lam, i) * _poisson_pmf(away_lam, j)
+            tau = _dc_tau(i, j, home_lam, away_lam, rho) if (i <= 1 and j <= 1) else 1.0
+            m[i, j] = base * tau
+    # Renormalize — tau adjustments can push the matrix slightly off summing to 1
+    total = m.sum()
+    if total > 0:
+        m /= total
     return m
 
 
@@ -87,10 +127,11 @@ def lambdas_from_h2h_odds(
 
 
 class PoissonModel:
-    def __init__(self, home_lam: float, away_lam: float):
+    def __init__(self, home_lam: float, away_lam: float, rho: float = -0.10):
         self.home_lam = home_lam
         self.away_lam = away_lam
-        self._matrix = score_matrix(home_lam, away_lam)
+        self.rho = rho
+        self._matrix = score_matrix(home_lam, away_lam, rho)
 
     # ── 1X2 ──────────────────────────────────────────────────────────────────
     @property
@@ -190,6 +231,100 @@ class PoissonModel:
         return total
 
 
+def fit_dixon_coles(
+    matches: list[dict],
+    xi: float = 0.0018,
+) -> dict:
+    """
+    Fit team-specific attack/defence strengths and a global home advantage
+    from historical match results, using the Dixon-Coles (1997) MLE
+    approach with exponential time-decay weighting.
+
+    matches: list of dicts, each with:
+        'home_team': str, 'away_team': str,
+        'home_goals': int, 'away_goals': int,
+        'days_ago': int   (0 = most recent, larger = older)
+
+    xi: time-decay rate. Weight of a match = exp(-xi * days_ago).
+        xi=0.0018 gives a match from a year ago (365 days) roughly
+        half the weight of today's match — a standard Dixon-Coles
+        setting from the original paper, not fit to any specific
+        league here.
+
+    Returns dict: {
+        'attack': {team: attack_strength},
+        'defence': {team: defence_strength},
+        'home_adv': float,
+        'teams': [team names],
+    }
+
+    Model: lambda_home = exp(attack[home] + defence[away] + home_adv)
+           lambda_away = exp(attack[away] + defence[home])
+    Attack/defence are centred (mean attack ~0) so they're only
+    meaningful relative to each other within this fit.
+    """
+    from scipy.optimize import minimize
+
+    teams = sorted({m["home_team"] for m in matches} | {m["away_team"] for m in matches})
+    n = len(teams)
+    idx = {t: i for i, t in enumerate(teams)}
+
+    weights = [math.exp(-xi * m["days_ago"]) for m in matches]
+
+    def unpack(params):
+        attack = params[:n]
+        defence = params[n:2 * n]
+        home_adv = params[2 * n]
+        return attack, defence, home_adv
+
+    def neg_log_likelihood(params):
+        attack, defence, home_adv = unpack(params)
+        ll = 0.0
+        for m, w in zip(matches, weights):
+            i, j = idx[m["home_team"]], idx[m["away_team"]]
+            lam_h = math.exp(attack[i] + defence[j] + home_adv)
+            lam_a = math.exp(attack[j] + defence[i])
+            lam_h = min(lam_h, 15)
+            lam_a = min(lam_a, 15)
+            ll += w * (poisson.logpmf(m["home_goals"], lam_h) + poisson.logpmf(m["away_goals"], lam_a))
+        return -ll
+
+    x0 = np.zeros(2 * n + 1)
+    x0[2 * n] = 0.25  # initial home advantage guess
+
+    # Constrain mean attack to 0 to avoid an unidentified degree of freedom
+    constraints = [{"type": "eq", "fun": lambda p: np.sum(p[:n])}]
+    res = minimize(neg_log_likelihood, x0, constraints=constraints, method="SLSQP",
+                    options={"maxiter": 300, "ftol": 1e-8})
+
+    attack, defence, home_adv = unpack(res.x)
+    return {
+        "attack": {t: round(float(attack[idx[t]]), 4) for t in teams},
+        "defence": {t: round(float(defence[idx[t]]), 4) for t in teams},
+        "home_adv": round(float(home_adv), 4),
+        "teams": teams,
+        "converged": bool(res.success),
+    }
+
+
+def lambdas_from_fit(fit: dict, home_team: str, away_team: str) -> tuple[float, float]:
+    """
+    Use a fit_dixon_coles() result to get expected goals for a specific
+    upcoming fixture. Falls back to league-average (attack=defence=0)
+    for any team not seen in the historical fit — e.g. a promoted side.
+    """
+    a = fit["attack"]
+    d = fit["defence"]
+    home_adv = fit["home_adv"]
+    ah, dh = a.get(home_team, 0.0), d.get(home_team, 0.0)
+    aa, da = a.get(away_team, 0.0), d.get(away_team, 0.0)
+    home_lam = math.exp(ah + da + home_adv)
+    away_lam = math.exp(aa + dh)
+    home_lam = max(0.3, min(4.0, home_lam))
+    away_lam = max(0.3, min(4.0, away_lam))
+    return home_lam, away_lam
+
+
 def fair_odds(p: float) -> float:
     """Convert probability to fair odds (no margin)."""
     if p <= 0:
@@ -204,3 +339,104 @@ def edge_pct(model_prob: float, bookmaker_odds: float) -> float:
     """
     implied = 1 / bookmaker_odds
     return round((model_prob - implied) * 100, 2)
+
+
+def lambdas_from_market_consensus(
+    outcome_odds: "dict[str, list[float]]",
+    league: str,
+) -> tuple[float, float]:
+    """
+    Build lambdas from a *consensus* (median/average) of several books'
+    odds rather than a single book's line. This breaks the circularity
+    of "derive lambda from Pinnacle, then compare to Pinnacle" — instead
+    the model represents the market's collective view, and edge is then
+    measured against whichever single book is currently mispriced
+    relative to that consensus.
+
+    outcome_odds: {"home": [list of odds from each book],
+                   "draw": [...], "away": [...]}
+    """
+    def med(xs):
+        xs = sorted(xs)
+        n = len(xs)
+        if n == 0:
+            return None
+        mid = n // 2
+        return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2
+
+    h, d, a = med(outcome_odds.get("home", [])), med(outcome_odds.get("draw", [])), med(outcome_odds.get("away", []))
+    if not (h and d and a):
+        raise ValueError("Need at least one odds entry for each of home/draw/away")
+    return lambdas_from_h2h_odds(h, d, a, league)
+
+
+def find_value_legs(
+    matches: list[dict],
+    league_map: dict,
+    min_model_prob: float = 0.55,
+    min_edge_pct: float = 2.0,
+    rho: float = -0.10,
+) -> list[dict]:
+    """
+    Scans a list of matches (each with 'home_team', 'away_team',
+    'sport_title', 'bookmakers') and returns legs where:
+      1. Lambdas are derived from the CONSENSUS of all books (not one
+         sharp book), avoiding circularity, and
+      2. The model probability beats min_model_prob (safety filter), and
+      3. At least one book's price offers >= min_edge_pct edge over the
+         model's fair probability (genuine value filter, not just
+         "model agrees with the favorite").
+
+    Returns list of dicts: match, pick, model_prob, best_price, book, edge_pct
+    """
+    results = []
+    for m in matches:
+        home, away = m["home_team"], m["away_team"]
+        league = league_map.get(m["sport_title"], "default")
+
+        outcome_odds = {"home": [], "draw": [], "away": []}
+        best = {}  # outcome name -> (best_price, book)
+        for bk in m.get("bookmakers", []):
+            for mk in bk.get("markets", []):
+                if mk["key"] != "h2h":
+                    continue
+                for o in mk["outcomes"]:
+                    price = o["price"]
+                    if o["name"] == home:
+                        outcome_odds["home"].append(price)
+                    elif o["name"] == away:
+                        outcome_odds["away"].append(price)
+                    elif o["name"] == "Draw":
+                        outcome_odds["draw"].append(price)
+                    if o["name"] not in best or price > best[o["name"]][0]:
+                        best[o["name"]] = (price, bk["title"])
+
+        if not (outcome_odds["home"] and outcome_odds["draw"] and outcome_odds["away"]):
+            continue
+
+        try:
+            home_lam, away_lam = lambdas_from_market_consensus(outcome_odds, league)
+        except ValueError:
+            continue
+
+        model = PoissonModel(home_lam, away_lam, rho=rho)
+        outcomes = [(home, model.p_home), (away, model.p_away), ("Draw", model.p_draw)]
+
+        for name, prob in outcomes:
+            if name not in best:
+                continue
+            price, book = best[name]
+            edge = edge_pct(prob, price)
+            if prob >= min_model_prob and edge >= min_edge_pct:
+                results.append({
+                    "league": m["sport_title"],
+                    "match": f"{home} vs {away}",
+                    "date": m.get("commence_time", "")[:10],
+                    "pick": f"{name} to win" if name != "Draw" else "Draw",
+                    "model_prob": prob,
+                    "best_price": price,
+                    "book": book,
+                    "edge_pct": edge,
+                })
+    results.sort(key=lambda r: -r["edge_pct"])
+    return results

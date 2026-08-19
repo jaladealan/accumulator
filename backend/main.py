@@ -7,6 +7,7 @@ import math
 import logging
 from datetime import datetime, timezone
 from typing import Optional
+import json
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
@@ -18,6 +19,8 @@ from models import (
     Match, MatchMarkets, AnalyzeRequest, AnalyzeAccuRequest, KellyRequest
 )
 from odds import LEAGUES, fetch_league_fixtures, build_markets, _extract_all_outcomes, _match_team
+from history import fetch_all_leagues, LEAGUE_TO_FD_CODE
+from poisson import fit_dixon_coles
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ load_dotenv(Path(__file__).parent / ".env")
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
+FOOTBALL_DATA_ORG_KEY = os.getenv("FOOTBALL_DATA_ORG_KEY", "")
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
 FRONTEND_ORIGIN_2 = os.getenv("FRONTEND_ORIGIN_2", "")
 
@@ -45,6 +49,101 @@ ai_client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY) if ANTHROPIC_API_KEY 
 # ── In-memory cache ────────────────────────────────────────────────────────────
 _fixtures_cache: dict[str, dict] = {}  # league_key → {matches, raw_games, fetched_at}
 _odds_timestamp: Optional[datetime] = None
+_dc_fits_cache: dict[str, dict] = {}  # league_key → fit_dixon_coles() result
+_dc_fits_timestamp: Optional[datetime] = None
+
+# ── Dixon-Coles fit persistence ──────────────────────────────────────────────
+# Two backends, auto-selected by what's configured:
+#
+# 1. Vercel KV / Upstash Redis (preferred for serverless deploys — this is
+#    what actually survives on Vercel, since function instances are
+#    stateless and disk writes don't persist across invocations). Attach
+#    a KV store to the Vercel project and it auto-injects KV_REST_API_URL
+#    + KV_REST_API_TOKEN — no extra setup needed beyond that.
+# 2. Local JSON file — fallback for Fly.io / any always-on VM, or local
+#    dev without a KV store attached.
+KV_REST_API_URL = os.getenv("KV_REST_API_URL", "")
+KV_REST_API_TOKEN = os.getenv("KV_REST_API_TOKEN", "")
+KV_KEY = "dc_fits_cache"
+
+DC_FIT_CACHE_PATH = Path(os.getenv("DC_FIT_CACHE_PATH", str(Path(__file__).parent / "dc_fits_cache.json")))
+
+
+async def _save_dc_fits(client: Optional["httpx.AsyncClient"] = None):
+    """Persist the current fit cache. Prefers KV; falls back to disk."""
+    payload = {
+        "fits": _dc_fits_cache,
+        "timestamp": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else None,
+    }
+    body = json.dumps(payload)
+
+    if KV_REST_API_URL and KV_REST_API_TOKEN:
+        try:
+            import httpx as _httpx
+            owns_client = client is None
+            client = client or _httpx.AsyncClient(timeout=10.0)
+            try:
+                # Upstash REST API: POST /set/{key} with the value as the raw body
+                r = await client.post(
+                    f"{KV_REST_API_URL}/set/{KV_KEY}",
+                    headers={"Authorization": f"Bearer {KV_REST_API_TOKEN}"},
+                    content=body,
+                )
+                r.raise_for_status()
+                logger.info("Saved Dixon-Coles fits to KV")
+                return
+            finally:
+                if owns_client:
+                    await client.aclose()
+        except Exception as e:
+            logger.error(f"KV save failed, falling back to disk: {e}")
+
+    try:
+        DC_FIT_CACHE_PATH.write_text(body)
+        logger.info(f"Saved Dixon-Coles fits to {DC_FIT_CACHE_PATH}")
+    except Exception as e:
+        # Non-fatal — worst case we just re-fit next time /api/history/fit is called.
+        logger.error(f"Failed to persist Dixon-Coles fits to disk: {e}")
+
+
+async def _load_dc_fits():
+    """Load a previously-saved fit cache. Prefers KV; falls back to disk."""
+    global _dc_fits_cache, _dc_fits_timestamp
+
+    if KV_REST_API_URL and KV_REST_API_TOKEN:
+        try:
+            import httpx as _httpx
+            async with _httpx.AsyncClient(timeout=10.0) as client:
+                r = await client.get(
+                    f"{KV_REST_API_URL}/get/{KV_KEY}",
+                    headers={"Authorization": f"Bearer {KV_REST_API_TOKEN}"},
+                )
+                r.raise_for_status()
+                result = r.json().get("result")
+                if result:
+                    payload = json.loads(result)
+                    _dc_fits_cache = payload.get("fits", {})
+                    ts = payload.get("timestamp")
+                    _dc_fits_timestamp = datetime.fromisoformat(ts) if ts else None
+                    logger.info(f"Loaded Dixon-Coles fits for {list(_dc_fits_cache.keys())} from KV (fitted {ts})")
+                    return
+        except Exception as e:
+            logger.error(f"KV load failed, falling back to disk: {e}")
+
+    if DC_FIT_CACHE_PATH.exists():
+        try:
+            payload = json.loads(DC_FIT_CACHE_PATH.read_text())
+            _dc_fits_cache = payload.get("fits", {})
+            ts = payload.get("timestamp")
+            _dc_fits_timestamp = datetime.fromisoformat(ts) if ts else None
+            logger.info(f"Loaded Dixon-Coles fits for {list(_dc_fits_cache.keys())} from disk (fitted {ts})")
+        except Exception as e:
+            logger.error(f"Failed to load Dixon-Coles fits from disk: {e}")
+
+
+@app.on_event("startup")
+async def _startup_load_fits():
+    await _load_dc_fits()
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _id_for(league: str, home: str, away: str) -> str:
@@ -66,6 +165,7 @@ async def health():
         "status": "ok",
         "ai_configured": bool(ANTHROPIC_API_KEY),
         "odds_configured": bool(ODDS_API_KEY),
+        "history_configured": bool(FOOTBALL_DATA_ORG_KEY),
         "odds_updated": _odds_timestamp.isoformat() if _odds_timestamp else None,
     }
 
@@ -121,6 +221,66 @@ async def get_fixtures(
     _odds_timestamp = datetime.now(timezone.utc)
     return matches
 
+@app.post("/api/history/fit")
+async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.keys()))):
+    """
+    Fetch historical results (football-data.org) and fit Dixon-Coles
+    team attack/defence + home-advantage parameters for each league.
+    Cached in memory; call again to refresh (e.g. weekly, as results
+    come in). Takes ~1 min for 5 leagues due to free-tier rate limits.
+    """
+    global _dc_fits_timestamp
+
+    if not FOOTBALL_DATA_ORG_KEY:
+        raise HTTPException(503, "FOOTBALL_DATA_ORG_KEY not configured on server")
+
+    league_keys = [k.strip() for k in leagues.split(",") if k.strip() in LEAGUE_TO_FD_CODE]
+    if not league_keys:
+        raise HTTPException(400, "No valid leagues specified")
+
+    league_map = {k: LEAGUE_TO_FD_CODE[k] for k in league_keys}
+    try:
+        history = await fetch_all_leagues(FOOTBALL_DATA_ORG_KEY, league_map=league_map)
+    except Exception as e:
+        raise HTTPException(502, f"football-data.org fetch failed: {e}")
+
+    fitted = {}
+    for lk, matches in history.items():
+        if len(matches) < 30:
+            logger.warning(f"Skipping fit for {lk}: only {len(matches)} historical matches (need 30+)")
+            continue
+        try:
+            _dc_fits_cache[lk] = fit_dixon_coles(matches)
+            fitted[lk] = {
+                "n_matches": len(matches),
+                "n_teams": len(_dc_fits_cache[lk]["teams"]),
+                "home_adv": _dc_fits_cache[lk]["home_adv"],
+                "converged": _dc_fits_cache[lk]["converged"],
+            }
+        except Exception as e:
+            logger.error(f"Fit failed for {lk}: {e}")
+
+    _dc_fits_timestamp = datetime.now(timezone.utc)
+    await _save_dc_fits()
+    return {"fitted": fitted, "timestamp": _dc_fits_timestamp.isoformat()}
+
+
+@app.get("/api/history/status")
+async def history_status():
+    """Show which leagues currently have a fitted Dixon-Coles model."""
+    age_hours = None
+    if _dc_fits_timestamp:
+        age_hours = round((datetime.now(timezone.utc) - _dc_fits_timestamp).total_seconds() / 3600, 1)
+    return {
+        "fitted_leagues": list(_dc_fits_cache.keys()),
+        "fitted_at": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else None,
+        "age_hours": age_hours,
+        "stale": age_hours is not None and age_hours > 24 * 7,  # nudge a refresh after a week
+        "fd_org_configured": bool(FOOTBALL_DATA_ORG_KEY),
+        "storage_backend": "kv" if (KV_REST_API_URL and KV_REST_API_TOKEN) else "disk",
+    }
+
+
 @app.get("/api/markets/{match_id}", response_model=MatchMarkets)
 async def get_markets(
     match_id: str,
@@ -152,7 +312,7 @@ async def get_markets(
         league=league, league_label=LEAGUES[league]["label"],
         date="",
     )
-    markets = build_markets(match, live_outcomes)
+    markets = build_markets(match, live_outcomes, dc_fit=_dc_fits_cache.get(league))
 
     return MatchMarkets(match_id=match_id, markets=markets)
 

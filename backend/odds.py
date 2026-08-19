@@ -7,7 +7,7 @@ import re
 import logging
 from typing import Optional
 from models import Match, Market, Outcome, MatchMarkets
-from poisson import PoissonModel, lambdas_from_strength, lambdas_from_h2h_odds, fair_odds, edge_pct
+from poisson import PoissonModel, lambdas_from_strength, lambdas_from_h2h_odds, lambdas_from_fit, fair_odds, edge_pct
 
 logger = logging.getLogger(__name__)
 
@@ -132,18 +132,31 @@ def build_markets(
     live_outcomes: dict[str, list[dict]],
     home_str: float = 60,
     away_str: float = 60,
+    dc_fit: Optional[dict] = None,
 ) -> list[Market]:
     """
     Build full market list, merging live odds + Poisson model.
-    Live odds take priority; model fills gaps and provides edge %.
+    Live odds take priority for display; the Poisson model provides the
+    "true" probability used for edge %.
+
+    Priority for expected-goals source (best to worst):
+      1. dc_fit — a fit_dixon_coles() result for this league, if the
+         caller has one cached (see /api/history/fit). This is the only
+         source that's NOT derived from the same odds it's compared
+         against, so it's the only one that can show genuine value
+         rather than the model just agreeing with the market.
+      2. live h2h odds, backed out via lambdas_from_h2h_odds (old
+         behaviour — circular, kept as a fallback).
+      3. crude team-strength heuristic (lambdas_from_strength).
     """
-    # Try to build Poisson model from live h2h odds first (more accurate)
     h2h = live_outcomes.get("h2h", [])
     home_live = _best_price(h2h, "homewin")
     draw_live = _best_price(h2h, "draw")
     away_live = _best_price(h2h, "awaywin")
 
-    if home_live and draw_live and away_live:
+    if dc_fit is not None:
+        home_lam, away_lam = lambdas_from_fit(dc_fit, match.home, match.away)
+    elif home_live and draw_live and away_live:
         home_lam, away_lam = lambdas_from_h2h_odds(
             home_live[0], draw_live[0], away_live[0], match.league
         )
