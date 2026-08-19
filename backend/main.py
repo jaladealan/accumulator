@@ -53,53 +53,66 @@ _dc_fits_cache: dict[str, dict] = {}  # league_key → fit_dixon_coles() result
 _dc_fits_timestamp: Optional[datetime] = None
 
 # ── Dixon-Coles fit persistence ──────────────────────────────────────────────
-# Two backends, auto-selected by what's configured:
-#
-# 1. Vercel KV / Upstash Redis (preferred for serverless deploys — this is
-#    what actually survives on Vercel, since function instances are
-#    stateless and disk writes don't persist across invocations). Attach
-#    a KV store to the Vercel project and it auto-injects KV_REST_API_URL
-#    + KV_REST_API_TOKEN — no extra setup needed beyond that.
-# 2. Local JSON file — fallback for Fly.io / any always-on VM, or local
-#    dev without a KV store attached.
-KV_REST_API_URL = os.getenv("KV_REST_API_URL", "")
-KV_REST_API_TOKEN = os.getenv("KV_REST_API_TOKEN", "")
-KV_KEY = "dc_fits_cache"
+# Backend of record: Supabase (Postgres via PostgREST). Chosen over plain
+# KV so the fitted models AND the raw historical match results are both
+# queryable/reviewable directly (e.g. via the Supabase dashboard or SQL),
+# not just an opaque JSON blob. Falls back to a local JSON file if
+# SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY aren't set (local dev, or
+# non-Supabase deploys).
+SUPABASE_URL = os.getenv("SUPABASE_URL", "")
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 
 DC_FIT_CACHE_PATH = Path(os.getenv("DC_FIT_CACHE_PATH", str(Path(__file__).parent / "dc_fits_cache.json")))
 
 
-async def _save_dc_fits(client: Optional["httpx.AsyncClient"] = None):
-    """Persist the current fit cache. Prefers KV; falls back to disk."""
-    payload = {
-        "fits": _dc_fits_cache,
-        "timestamp": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else None,
-    }
-    body = json.dumps(payload)
+def _supabase_configured() -> bool:
+    return bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
 
-    if KV_REST_API_URL and KV_REST_API_TOKEN:
+
+def _supabase_headers() -> dict:
+    return {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+
+
+async def _save_dc_fits():
+    """Persist the current fit cache. Prefers Supabase; falls back to disk."""
+    if _supabase_configured():
         try:
             import httpx as _httpx
-            owns_client = client is None
-            client = client or _httpx.AsyncClient(timeout=10.0)
-            try:
-                # Upstash REST API: POST /set/{key} with the value as the raw body
-                r = await client.post(
-                    f"{KV_REST_API_URL}/set/{KV_KEY}",
-                    headers={"Authorization": f"Bearer {KV_REST_API_TOKEN}"},
-                    content=body,
-                )
-                r.raise_for_status()
-                logger.info("Saved Dixon-Coles fits to KV")
-                return
-            finally:
-                if owns_client:
-                    await client.aclose()
+            rows = []
+            for league_key, fit in _dc_fits_cache.items():
+                rows.append({
+                    "league_key": league_key,
+                    "attack": fit.get("attack", {}),
+                    "defence": fit.get("defence", {}),
+                    "home_adv": fit.get("home_adv", 0.0),
+                    "teams": fit.get("teams", []),
+                    "converged": fit.get("converged", False),
+                    "n_matches": fit.get("n_matches", 0),
+                    "fitted_at": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else datetime.now(timezone.utc).isoformat(),
+                })
+            if rows:
+                async with _httpx.AsyncClient(timeout=15.0) as client:
+                    r = await client.post(
+                        f"{SUPABASE_URL}/rest/v1/dc_fits?on_conflict=league_key",
+                        headers={**_supabase_headers(), "Prefer": "resolution=merge-duplicates"},
+                        json=rows,
+                    )
+                    r.raise_for_status()
+            logger.info(f"Saved Dixon-Coles fits for {list(_dc_fits_cache.keys())} to Supabase")
+            return
         except Exception as e:
-            logger.error(f"KV save failed, falling back to disk: {e}")
+            logger.error(f"Supabase save failed, falling back to disk: {e}")
 
     try:
-        DC_FIT_CACHE_PATH.write_text(body)
+        payload = {
+            "fits": _dc_fits_cache,
+            "timestamp": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else None,
+        }
+        DC_FIT_CACHE_PATH.write_text(json.dumps(payload))
         logger.info(f"Saved Dixon-Coles fits to {DC_FIT_CACHE_PATH}")
     except Exception as e:
         # Non-fatal — worst case we just re-fit next time /api/history/fit is called.
@@ -107,28 +120,37 @@ async def _save_dc_fits(client: Optional["httpx.AsyncClient"] = None):
 
 
 async def _load_dc_fits():
-    """Load a previously-saved fit cache. Prefers KV; falls back to disk."""
+    """Load previously-saved fits. Prefers Supabase; falls back to disk."""
     global _dc_fits_cache, _dc_fits_timestamp
 
-    if KV_REST_API_URL and KV_REST_API_TOKEN:
+    if _supabase_configured():
         try:
             import httpx as _httpx
-            async with _httpx.AsyncClient(timeout=10.0) as client:
+            async with _httpx.AsyncClient(timeout=15.0) as client:
                 r = await client.get(
-                    f"{KV_REST_API_URL}/get/{KV_KEY}",
-                    headers={"Authorization": f"Bearer {KV_REST_API_TOKEN}"},
+                    f"{SUPABASE_URL}/rest/v1/dc_fits?select=*",
+                    headers=_supabase_headers(),
                 )
                 r.raise_for_status()
-                result = r.json().get("result")
-                if result:
-                    payload = json.loads(result)
-                    _dc_fits_cache = payload.get("fits", {})
-                    ts = payload.get("timestamp")
-                    _dc_fits_timestamp = datetime.fromisoformat(ts) if ts else None
-                    logger.info(f"Loaded Dixon-Coles fits for {list(_dc_fits_cache.keys())} from KV (fitted {ts})")
+                rows = r.json()
+                if rows:
+                    _dc_fits_cache = {
+                        row["league_key"]: {
+                            "attack": row["attack"],
+                            "defence": row["defence"],
+                            "home_adv": row["home_adv"],
+                            "teams": row["teams"],
+                            "converged": row["converged"],
+                            "n_matches": row.get("n_matches", 0),
+                        }
+                        for row in rows
+                    }
+                    latest = max((row["fitted_at"] for row in rows), default=None)
+                    _dc_fits_timestamp = datetime.fromisoformat(latest.replace("Z", "+00:00")) if latest else None
+                    logger.info(f"Loaded Dixon-Coles fits for {list(_dc_fits_cache.keys())} from Supabase (fitted {latest})")
                     return
         except Exception as e:
-            logger.error(f"KV load failed, falling back to disk: {e}")
+            logger.error(f"Supabase load failed, falling back to disk: {e}")
 
     if DC_FIT_CACHE_PATH.exists():
         try:
@@ -139,6 +161,41 @@ async def _load_dc_fits():
             logger.info(f"Loaded Dixon-Coles fits for {list(_dc_fits_cache.keys())} from disk (fitted {ts})")
         except Exception as e:
             logger.error(f"Failed to load Dixon-Coles fits from disk: {e}")
+
+
+async def _save_historical_matches(league_key: str, matches: list[dict]):
+    """
+    Upsert raw historical match results into Supabase for review/audit —
+    separate from the fitted parameters, so you (or I, via the Supabase
+    connector) can query actual match-by-match history directly.
+    No-op if Supabase isn't configured (history review is a Supabase-only
+    feature; the disk fallback only stores the fit, not raw matches).
+    """
+    if not _supabase_configured() or not matches:
+        return
+    try:
+        import httpx as _httpx
+        rows = [{
+            "league_key": league_key,
+            "home_team": m["home_team"],
+            "away_team": m["away_team"],
+            "home_goals": m["home_goals"],
+            "away_goals": m["away_goals"],
+            "match_date": (datetime.now(timezone.utc) - __import__("datetime").timedelta(days=m["days_ago"])).isoformat(),
+        } for m in matches]
+        async with _httpx.AsyncClient(timeout=30.0) as client:
+            # Batch in chunks to stay well under any request-size limits
+            for i in range(0, len(rows), 200):
+                chunk = rows[i:i + 200]
+                r = await client.post(
+                    f"{SUPABASE_URL}/rest/v1/historical_matches?on_conflict=league_key,home_team,away_team,match_date",
+                    headers={**_supabase_headers(), "Prefer": "resolution=ignore-duplicates"},
+                    json=chunk,
+                )
+                r.raise_for_status()
+        logger.info(f"Saved {len(rows)} historical matches for {league_key} to Supabase")
+    except Exception as e:
+        logger.error(f"Failed to save historical matches for {league_key} to Supabase: {e}")
 
 
 @app.on_event("startup")
@@ -250,13 +307,16 @@ async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.ke
             logger.warning(f"Skipping fit for {lk}: only {len(matches)} historical matches (need 30+)")
             continue
         try:
-            _dc_fits_cache[lk] = fit_dixon_coles(matches)
+            fit = fit_dixon_coles(matches)
+            fit["n_matches"] = len(matches)
+            _dc_fits_cache[lk] = fit
             fitted[lk] = {
                 "n_matches": len(matches),
-                "n_teams": len(_dc_fits_cache[lk]["teams"]),
-                "home_adv": _dc_fits_cache[lk]["home_adv"],
-                "converged": _dc_fits_cache[lk]["converged"],
+                "n_teams": len(fit["teams"]),
+                "home_adv": fit["home_adv"],
+                "converged": fit["converged"],
             }
+            await _save_historical_matches(lk, matches)
         except Exception as e:
             logger.error(f"Fit failed for {lk}: {e}")
 
@@ -277,7 +337,7 @@ async def history_status():
         "age_hours": age_hours,
         "stale": age_hours is not None and age_hours > 24 * 7,  # nudge a refresh after a week
         "fd_org_configured": bool(FOOTBALL_DATA_ORG_KEY),
-        "storage_backend": "kv" if (KV_REST_API_URL and KV_REST_API_TOKEN) else "disk",
+        "storage_backend": "supabase" if _supabase_configured() else "disk",
     }
 
 

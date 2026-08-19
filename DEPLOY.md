@@ -10,12 +10,13 @@ as a Python serverless function at `/api/*`.
 
 ```
 accumulator/
-  vercel.json          ← routing config (already set up)
-  api/
-    index.py           ← FastAPI app (serverless function)
+  vercel.json          ← routing config (already set up; backend root = backend/)
+  backend/
+    main.py             ← FastAPI app entrypoint
     models.py
     odds.py
     poisson.py
+    history.py           ← football-data.org ingestion + Dixon-Coles fit persistence
     requirements.txt
   frontend/
     dist/              ← built by Vercel automatically
@@ -23,6 +24,11 @@ accumulator/
     package.json
     vite.config.ts
 ```
+
+> Note: an older `api/` directory exists in this repo from a previous
+> layout and is unused — `vercel.json` routes to `backend/`. Safe to
+> delete `api/` once you've confirmed deploys are working, to avoid
+> confusion about which copy is live.
 
 ---
 
@@ -52,8 +58,15 @@ In Vercel → Project → Settings → Environment Variables, add:
 |------|-------|
 | `ANTHROPIC_API_KEY` | `sk-ant-...` |
 | `ODDS_API_KEY` | from the-odds-api.com |
+| `FOOTBALL_DATA_ORG_KEY` | free key from football-data.org — powers historical fitting |
+| `SUPABASE_URL` | `https://zunjavamxwwkwncuhnvl.supabase.co` |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase → Project Settings → API → `service_role` secret. **Never expose this client-side** — server env var only. |
 
 Click **Deploy**.
+
+Once deployed, hit `POST /api/history/fit` once to populate Supabase
+(`dc_fits` + `historical_matches` tables) — after that, every cold start
+loads the fit from Supabase instead of needing to refetch.
 
 ---
 
