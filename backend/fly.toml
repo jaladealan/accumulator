@@ -1,0 +1,21 @@
+# fly.toml — Fly.io config for the FastAPI backend
+# Deploy: fly launch (first time) or fly deploy (updates)
+
+app = "accumulator-backend"   # change to your app name
+primary_region = "lhr"        # London — closest to Nigeria via EU
+
+[build]
+
+[env]
+  PORT = "8080"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"    # stops when idle to save cost
+  auto_start_machines = true
+  min_machines_running = 0       # set to 1 to avoid cold starts ($3/mo)
+
+[[vm]]
+  size = "shared-cpu-1x"         # free tier machine
+  memory = "256mb"
