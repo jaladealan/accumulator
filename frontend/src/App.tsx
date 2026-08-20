@@ -213,7 +213,7 @@ export default function App() {
               <div className="pills-loading"><span className="spin" /> Loading markets…</div>
             </div>
           );
-          return <MatchCard key={m.id} match={m} markets={mm.markets} activeMarketKey={marketFilter} />;
+          return <MatchCard key={m.id} match={m} markets={mm.markets} activeMarketKey={marketFilter} modelSource={mm.model_source} />;
         })}
       </div>
 

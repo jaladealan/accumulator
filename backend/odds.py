@@ -133,7 +133,7 @@ def build_markets(
     home_str: float = 60,
     away_str: float = 60,
     dc_fit: Optional[dict] = None,
-) -> list[Market]:
+) -> tuple[list[Market], str]:
     """
     Build full market list, merging live odds + Poisson model.
     Live odds take priority for display; the Poisson model provides the
@@ -148,6 +148,12 @@ def build_markets(
       2. live h2h odds, backed out via lambdas_from_h2h_odds (old
          behaviour — circular, kept as a fallback).
       3. crude team-strength heuristic (lambdas_from_strength).
+
+    Returns (markets, model_source) — model_source tells the caller
+    (and ultimately the frontend, via MatchMarkets.model_source) which
+    of the three actually backed the probabilities in this response, so
+    it's never silently ambiguous whether a given match's numbers came
+    from real historical form or a fallback.
     """
     h2h = live_outcomes.get("h2h", [])
     home_live = _best_price(h2h, "homewin")
@@ -156,12 +162,15 @@ def build_markets(
 
     if dc_fit is not None:
         home_lam, away_lam = lambdas_from_fit(dc_fit, match.home, match.away)
+        model_source = "historical_fit"
     elif home_live and draw_live and away_live:
         home_lam, away_lam = lambdas_from_h2h_odds(
             home_live[0], draw_live[0], away_live[0], match.league
         )
+        model_source = "odds_derived"
     else:
         home_lam, away_lam = lambdas_from_strength(home_str, away_str, match.league)
+        model_source = "heuristic"
 
     pm = PoissonModel(home_lam, away_lam)
 
@@ -263,4 +272,4 @@ def build_markets(
         Outcome(label="Draw + U2.5", odds=fair_odds(pm.p_draw_and_under(2.5)), model_odds=fair_odds(pm.p_draw_and_under(2.5)), model_prob=round(pm.p_draw_and_under(2.5), 4), implied_prob=round(pm.p_draw_and_under(2.5), 4), is_live=False, correlated=True, corr_note="Strong positive correlation — draws are low-scoring games"),
     ]))
 
-    return markets
+    return markets, model_source

@@ -31,6 +31,7 @@ export interface Market {
 export interface MatchMarkets {
   match_id: string;
   markets: Market[];
+  model_source: 'historical_fit' | 'odds_derived' | 'heuristic';
 }
 
 export interface Pick {

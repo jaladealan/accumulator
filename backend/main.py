@@ -10,7 +10,7 @@ from typing import Optional
 import json
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
 import anthropic
@@ -92,6 +92,8 @@ async def _save_dc_fits():
                     "teams": fit.get("teams", []),
                     "converged": fit.get("converged", False),
                     "n_matches": fit.get("n_matches", 0),
+                    "matches_played": fit.get("matches_played", {}),
+                    "reliable": fit.get("reliable", {}),
                     "fitted_at": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else datetime.now(timezone.utc).isoformat(),
                 })
             if rows:
@@ -142,6 +144,8 @@ async def _load_dc_fits():
                             "teams": row["teams"],
                             "converged": row["converged"],
                             "n_matches": row.get("n_matches", 0),
+                            "matches_played": row.get("matches_played", {}),
+                            "reliable": row.get("reliable", {}),
                         }
                         for row in rows
                     }
@@ -205,6 +209,40 @@ async def _save_historical_matches(league_key: str, matches: list[dict]):
         logger.info(f"Upserted {len(rows)} historical matches for {league_key} to Supabase")
     except Exception as e:
         logger.error(f"Failed to save historical matches for {league_key} to Supabase: {e}")
+
+
+async def _dedupe_historical_matches(league_key: Optional[str] = None) -> dict:
+    """
+    Remove duplicate historical_matches rows sharing the same
+    (league_key, home_team, away_team, home_goals, away_goals) but
+    different match_date — the signature left by the reinsert-
+    duplication bug fixed 2026-08-19 (see history.py's match_date
+    handling), and a safety net against similar bugs recurring.
+    Keeps the earliest-inserted row of each duplicate group.
+
+    Calls the dedupe_historical_matches() Postgres function (created
+    via a Supabase migration) rather than attempting a raw window-
+    function DELETE through PostgREST directly, which doesn't support
+    that pattern. Runs automatically at the start of /api/history/fit.
+    """
+    if not _supabase_configured():
+        return {"deleted": 0, "skipped": "supabase not configured"}
+    try:
+        import httpx as _httpx
+        async with _httpx.AsyncClient(timeout=30.0) as client:
+            r = await client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/dedupe_historical_matches",
+                headers=_supabase_headers(),
+                json={"p_league_key": league_key},
+            )
+            r.raise_for_status()
+            deleted = r.json()
+            if deleted:
+                logger.info(f"Deduped {deleted} duplicate historical_matches rows (league={league_key or 'all'})")
+            return {"deleted": deleted}
+    except Exception as e:
+        logger.error(f"Dedupe failed (non-fatal, fit continues): {e}")
+        return {"deleted": 0, "error": str(e)}
 
 
 @app.on_event("startup")
@@ -287,22 +325,27 @@ async def get_fixtures(
     _odds_timestamp = datetime.now(timezone.utc)
     return matches
 
-@app.post("/api/history/fit")
-async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.keys()))):
+async def _run_history_fit(league_keys: list[str]) -> dict:
     """
-    Fetch historical results (football-data.org) and fit Dixon-Coles
-    team attack/defence + home-advantage parameters for each league.
-    Cached in memory; call again to refresh (e.g. weekly, as results
-    come in). Takes ~1 min for 5 leagues due to free-tier rate limits.
+    Shared implementation behind both /api/history/fit (manual, POST)
+    and /api/cron/history-fit (scheduled, GET — see vercel.json crons).
+    Vercel's native cron scheduler only issues GET requests, so the
+    POST endpoint couldn't be triggered by it directly; this helper
+    lets both routes share one implementation instead of duplicating it.
     """
     global _dc_fits_timestamp
 
     if not FOOTBALL_DATA_ORG_KEY:
         raise HTTPException(503, "FOOTBALL_DATA_ORG_KEY not configured on server")
-
-    league_keys = [k.strip() for k in leagues.split(",") if k.strip() in LEAGUE_TO_FD_CODE]
     if not league_keys:
         raise HTTPException(400, "No valid leagues specified")
+
+    # Clean up any duplicate rows from a prior run before doing anything
+    # else — cheap, and means a re-fit is always safe to call even if a
+    # previous run left drift behind (see _dedupe_historical_matches).
+    dedupe_results = {}
+    for lk in league_keys:
+        dedupe_results[lk] = await _dedupe_historical_matches(lk)
 
     league_map = {k: LEAGUE_TO_FD_CODE[k] for k in league_keys}
     try:
@@ -324,6 +367,8 @@ async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.ke
                 "n_teams": len(fit["teams"]),
                 "home_adv": fit["home_adv"],
                 "converged": fit["converged"],
+                "unreliable_teams": [t for t, ok in fit.get("reliable", {}).items() if not ok],
+                "deduped_before_fetch": dedupe_results.get(lk, {}).get("deleted", 0),
             }
             await _save_historical_matches(lk, matches)
         except Exception as e:
@@ -332,6 +377,47 @@ async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.ke
     _dc_fits_timestamp = datetime.now(timezone.utc)
     await _save_dc_fits()
     return {"fitted": fitted, "timestamp": _dc_fits_timestamp.isoformat()}
+
+
+@app.post("/api/history/fit")
+async def fit_history(leagues: str = Query(default=",".join(LEAGUE_TO_FD_CODE.keys()))):
+    """
+    Fetch historical results (football-data.org) and fit Dixon-Coles
+    team attack/defence + home-advantage parameters for each league.
+    Cached in memory; call again to refresh (e.g. weekly, as results
+    come in). Takes ~1 min for 5 leagues due to free-tier rate limits.
+
+    For manual/on-demand refreshes. See /api/cron/history-fit for the
+    scheduled equivalent Vercel Cron calls automatically.
+    """
+    league_keys = [k.strip() for k in leagues.split(",") if k.strip() in LEAGUE_TO_FD_CODE]
+    return await _run_history_fit(league_keys)
+
+
+@app.get("/api/cron/history-fit")
+async def cron_history_fit(request: Request):
+    """
+    Scheduled equivalent of POST /api/history/fit, triggered weekly by
+    Vercel Cron (see the "crons" entry in vercel.json). Vercel's cron
+    scheduler only sends GET requests, hence this separate route rather
+    than reusing the POST endpoint directly.
+
+    Vercel automatically attaches "Authorization: Bearer {CRON_SECRET}"
+    to cron-triggered requests when a CRON_SECRET env var is set on the
+    project — this checks that header so the endpoint can't be
+    triggered by anyone who simply finds the URL. If CRON_SECRET isn't
+    configured, the check is skipped (useful for local testing) but you
+    should set one before relying on this in production.
+    """
+    cron_secret = os.getenv("CRON_SECRET", "")
+    if cron_secret:
+        auth_header = request.headers.get("authorization", "")
+        if auth_header != f"Bearer {cron_secret}":
+            raise HTTPException(401, "Unauthorized")
+
+    all_leagues = list(LEAGUE_TO_FD_CODE.keys())
+    logger.info(f"Scheduled history fit triggered for {all_leagues}")
+    return await _run_history_fit(all_leagues)
 
 
 @app.get("/api/history/status")
@@ -381,9 +467,9 @@ async def get_markets(
         league=league, league_label=LEAGUES[league]["label"],
         date="",
     )
-    markets = build_markets(match, live_outcomes, dc_fit=_dc_fits_cache.get(league))
+    markets, model_source = build_markets(match, live_outcomes, dc_fit=_dc_fits_cache.get(league))
 
-    return MatchMarkets(match_id=match_id, markets=markets)
+    return MatchMarkets(match_id=match_id, markets=markets, model_source=model_source)
 
 @app.post("/api/odds/refresh")
 async def refresh_odds(leagues: str = Query(default=",".join(LEAGUES.keys()))):

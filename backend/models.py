@@ -35,6 +35,7 @@ class Market(BaseModel):
 class MatchMarkets(BaseModel):
     match_id: str
     markets: list[Market]
+    model_source: str = "heuristic"   # "historical_fit" | "odds_derived" | "heuristic"
 
 
 class AnalyzeRequest(BaseModel):

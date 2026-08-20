@@ -234,6 +234,7 @@ class PoissonModel:
 def fit_dixon_coles(
     matches: list[dict],
     xi: float = 0.0018,
+    min_matches_played: int = 5,
 ) -> dict:
     """
     Fit team-specific attack/defence strengths and a global home advantage
@@ -251,11 +252,24 @@ def fit_dixon_coles(
         setting from the original paper, not fit to any specific
         league here.
 
+    min_matches_played: teams with fewer than this many matches in the
+        dataset are still included in the MLE fit (excluding them
+        outright would bias the *other* teams' parameters, since every
+        match involves two teams), but are flagged as "reliable": False
+        in the output. A team with 1-2 matches has almost no signal
+        constraining its own attack/defence values, and the fit can
+        assign it an extreme, meaningless number (seen in practice:
+        an attack rating of -12 for a team with a single match, versus
+        a normal range of roughly -0.6 to +1.2). Callers (see
+        lambdas_from_fit) should not trust unreliable teams' numbers.
+
     Returns dict: {
         'attack': {team: attack_strength},
         'defence': {team: defence_strength},
         'home_adv': float,
         'teams': [team names],
+        'matches_played': {team: int},
+        'reliable': {team: bool},   -- True if matches_played >= min_matches_played
     }
 
     Model: lambda_home = exp(attack[home] + defence[away] + home_adv)
@@ -264,10 +278,16 @@ def fit_dixon_coles(
     meaningful relative to each other within this fit.
     """
     from scipy.optimize import minimize
+    from collections import Counter
 
     teams = sorted({m["home_team"] for m in matches} | {m["away_team"] for m in matches})
     n = len(teams)
     idx = {t: i for i, t in enumerate(teams)}
+
+    matches_played = Counter()
+    for m in matches:
+        matches_played[m["home_team"]] += 1
+        matches_played[m["away_team"]] += 1
 
     weights = [math.exp(-xi * m["days_ago"]) for m in matches]
 
@@ -304,6 +324,8 @@ def fit_dixon_coles(
         "home_adv": round(float(home_adv), 4),
         "teams": teams,
         "converged": bool(res.success),
+        "matches_played": dict(matches_played),
+        "reliable": {t: matches_played[t] >= min_matches_played for t in teams},
     }
 
 
@@ -311,13 +333,22 @@ def lambdas_from_fit(fit: dict, home_team: str, away_team: str) -> tuple[float, 
     """
     Use a fit_dixon_coles() result to get expected goals for a specific
     upcoming fixture. Falls back to league-average (attack=defence=0)
-    for any team not seen in the historical fit — e.g. a promoted side.
+    for any team not seen in the historical fit (e.g. a promoted side)
+    OR any team flagged unreliable (too few matches played for the fit
+    to have meaningful signal on that team specifically) — using the
+    fitted-but-unreliable number would silently produce a bad
+    probability that looks just as confident as a well-supported one.
     """
     a = fit["attack"]
     d = fit["defence"]
     home_adv = fit["home_adv"]
-    ah, dh = a.get(home_team, 0.0), d.get(home_team, 0.0)
-    aa, da = a.get(away_team, 0.0), d.get(away_team, 0.0)
+    reliable = fit.get("reliable", {})
+
+    ah = a.get(home_team, 0.0) if reliable.get(home_team, False) else 0.0
+    dh = d.get(home_team, 0.0) if reliable.get(home_team, False) else 0.0
+    aa = a.get(away_team, 0.0) if reliable.get(away_team, False) else 0.0
+    da = d.get(away_team, 0.0) if reliable.get(away_team, False) else 0.0
+
     home_lam = math.exp(ah + da + home_adv)
     away_lam = math.exp(aa + dh)
     home_lam = max(0.3, min(4.0, home_lam))

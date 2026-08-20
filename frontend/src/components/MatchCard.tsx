@@ -8,13 +8,32 @@ interface Props {
   match: Match;
   markets: Market[];
   activeMarketKey: string;
+  modelSource?: 'historical_fit' | 'odds_derived' | 'heuristic';
 }
+
+const MODEL_SOURCE_LABEL: Record<string, { text: string; title: string; className: string }> = {
+  historical_fit: {
+    text: 'Historical fit',
+    title: 'Probabilities from a Dixon-Coles model fit on real match results for this league — independent of the displayed odds.',
+    className: 'bg-emerald-900/40 text-emerald-300 border-emerald-700',
+  },
+  odds_derived: {
+    text: 'Odds-derived',
+    title: 'No historical fit available for this league yet — probabilities are backed out from live bookmaker odds, so "edge" here mostly reflects the model agreeing with the market rather than independent signal.',
+    className: 'bg-amber-900/40 text-amber-300 border-amber-700',
+  },
+  heuristic: {
+    text: 'Heuristic',
+    title: 'No historical fit or live odds available — probabilities use a crude team-strength placeholder. Treat these as rough estimates only.',
+    className: 'bg-red-900/40 text-red-300 border-red-700',
+  },
+};
 
 function confKeyFor(matchId: string, mktKey: string, oi: number) {
   return `${matchId}:${mktKey}:${oi}`;
 }
 
-export function MatchCard({ match, markets, activeMarketKey }: Props) {
+export function MatchCard({ match, markets, activeMarketKey, modelSource }: Props) {
   const { picks, setPick, confidence, setConfidence, mode, minConfidence } = useStore();
   const [analyzing, setAnalyzing] = useState<string | null>(null);
 
@@ -23,6 +42,8 @@ export function MatchCard({ match, markets, activeMarketKey }: Props) {
 
   const market = markets.find(m => m.key === activeMarketKey);
   if (!market) return null;
+
+  const sourceBadge = modelSource ? MODEL_SOURCE_LABEL[modelSource] : null;
 
   async function analyze(outcome: Outcome, oi: number) {
     const ck = confKeyFor(match.id, market!.key, oi);
@@ -62,6 +83,14 @@ export function MatchCard({ match, markets, activeMarketKey }: Props) {
           </div>
           <div className="mc-meta">
             {match.league_label} · {match.date}
+            {sourceBadge && (
+              <span
+                title={sourceBadge.title}
+                className={`ml-2 inline-block px-1.5 py-0.5 rounded text-[10px] font-medium border ${sourceBadge.className}`}
+              >
+                {sourceBadge.text}
+              </span>
+            )}
           </div>
         </div>
         {hasPick && (
