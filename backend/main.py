@@ -471,6 +471,76 @@ async def get_markets(
 
     return MatchMarkets(match_id=match_id, markets=markets, model_source=model_source)
 
+@app.get("/api/export")
+async def export_games(
+    leagues: str = Query(default=",".join(LEAGUES.keys())),
+):
+    """
+    Bundle fixtures + markets for the requested leagues into one JSON
+    payload, for offline/manual analysis (e.g. pasting into a chat) instead
+    of calling the AI analysis endpoints.
+    """
+    league_keys = [k.strip() for k in leagues.split(",") if k.strip() in LEAGUES]
+    if not league_keys:
+        raise HTTPException(400, "No valid leagues specified")
+
+    export: dict = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "leagues": [],
+    }
+
+    for lk in league_keys:
+        meta = LEAGUES[lk]
+        cached = _fixtures_cache.get(lk, {})
+        games = cached.get("games", [])
+
+        if not games:
+            if not ODDS_API_KEY:
+                raise HTTPException(503, "ODDS_API_KEY not configured on server")
+            try:
+                games = await fetch_league_fixtures(meta["sport"], ODDS_API_KEY)
+                _fixtures_cache[lk] = {"games": games, "fetched_at": datetime.now(timezone.utc)}
+                cached = _fixtures_cache[lk]
+            except Exception as e:
+                logger.error(f"Failed to fetch {lk} for export: {e}")
+                games = []
+
+        league_entry: dict = {
+            "league_key": lk,
+            "league_label": meta["label"],
+            "fetched_at": cached.get("fetched_at").isoformat() if cached.get("fetched_at") else None,
+            "dc_fit": _dc_fits_cache.get(lk),
+            "dc_fitted_at": _dc_fits_timestamp.isoformat() if _dc_fits_timestamp else None,
+            "games": [],
+        }
+
+        for g in games:
+            match_id = _id_for(lk, g["home_team"], g["away_team"])
+            match = Match(
+                id=match_id,
+                home=g["home_team"],
+                away=g["away_team"],
+                league=lk,
+                league_label=meta["label"],
+                date=_parse_date(g.get("commence_time")),
+                commence_time=g.get("commence_time"),
+            )
+            live_outcomes = _extract_all_outcomes(g)
+            markets, model_source = build_markets(match, live_outcomes, dc_fit=_dc_fits_cache.get(lk))
+
+            league_entry["games"].append({
+                "id": match_id,
+                "home": g["home_team"],
+                "away": g["away_team"],
+                "commence_time": g.get("commence_time"),
+                "model_source": model_source,
+                "markets": [m.dict() if hasattr(m, "dict") else m for m in markets],
+            })
+
+        export["leagues"].append(league_entry)
+
+    return export
+
 @app.post("/api/odds/refresh")
 async def refresh_odds(leagues: str = Query(default=",".join(LEAGUES.keys()))):
     """Re-fetch odds for specified leagues in parallel."""
