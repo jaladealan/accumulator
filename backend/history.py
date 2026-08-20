@@ -48,8 +48,13 @@ async def fetch_finished_matches(
     calls out to respect that.
     """
     if seasons is None:
+        # Default to the current season only (not current + previous) —
+        # keeps a single /api/history/fit call well under Vercel's
+        # function time limit even on the Hobby plan's 60s cap. Pass
+        # seasons explicitly (or call per-league via ?leagues=EPL) if you
+        # want more history and can tolerate a longer/split request.
         this_year = datetime.now(timezone.utc).year
-        seasons = [this_year - 1, this_year]
+        seasons = [this_year]
 
     headers = {"X-Auth-Token": api_key}
     all_matches: list[dict] = []
@@ -81,10 +86,16 @@ async def fetch_finished_matches(
 def to_fit_format(raw_matches: list[dict], reference_date: Optional[datetime] = None) -> list[dict]:
     """
     Convert football-data.org match JSON into the format fit_dixon_coles()
-    expects: {home_team, away_team, home_goals, away_goals, days_ago}.
+    expects: {home_team, away_team, home_goals, away_goals, days_ago,
+    match_date}.
 
-    Skips matches with no final score (shouldn't happen with
-    status=FINISHED, but defensive).
+    match_date is the fixture's REAL date (kept for storage/dedup) —
+    days_ago is derived from it at call time for the fit itself. Keeping
+    only days_ago (dropping the real date) was a bug: since days_ago is
+    relative to "now", recomputing it on every fit run made every match
+    look like a brand-new timestamp, so re-running the fit repeatedly
+    kept inserting duplicate copies of the same fixtures into storage
+    instead of updating/skipping them.
     """
     ref = reference_date or datetime.now(timezone.utc)
     out = []
@@ -104,6 +115,7 @@ def to_fit_format(raw_matches: list[dict], reference_date: Optional[datetime] = 
             "home_goals": int(hg),
             "away_goals": int(ag),
             "days_ago": days_ago,
+            "match_date": match_date.isoformat(),
         })
     return out
 

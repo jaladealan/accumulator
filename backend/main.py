@@ -170,6 +170,12 @@ async def _save_historical_matches(league_key: str, matches: list[dict]):
     connector) can query actual match-by-match history directly.
     No-op if Supabase isn't configured (history review is a Supabase-only
     feature; the disk fallback only stores the fit, not raw matches).
+
+    Uses each match's real fixture date (from history.py's
+    to_fit_format), not one derived from days_ago at save time — using
+    the latter caused every re-run of /api/history/fit to insert fresh
+    duplicate rows for the same fixtures, since "now - days_ago" changes
+    every time "now" does.
     """
     if not _supabase_configured() or not matches:
         return
@@ -181,19 +187,22 @@ async def _save_historical_matches(league_key: str, matches: list[dict]):
             "away_team": m["away_team"],
             "home_goals": m["home_goals"],
             "away_goals": m["away_goals"],
-            "match_date": (datetime.now(timezone.utc) - __import__("datetime").timedelta(days=m["days_ago"])).isoformat(),
-        } for m in matches]
+            "match_date": m["match_date"],
+        } for m in matches if "match_date" in m]
         async with _httpx.AsyncClient(timeout=30.0) as client:
-            # Batch in chunks to stay well under any request-size limits
+            # Batch in chunks to stay well under any request-size limits.
+            # merge-duplicates (not ignore) so re-fetching the same
+            # fixture (e.g. a score correction) updates rather than
+            # silently no-ops.
             for i in range(0, len(rows), 200):
                 chunk = rows[i:i + 200]
                 r = await client.post(
                     f"{SUPABASE_URL}/rest/v1/historical_matches?on_conflict=league_key,home_team,away_team,match_date",
-                    headers={**_supabase_headers(), "Prefer": "resolution=ignore-duplicates"},
+                    headers={**_supabase_headers(), "Prefer": "resolution=merge-duplicates"},
                     json=chunk,
                 )
                 r.raise_for_status()
-        logger.info(f"Saved {len(rows)} historical matches for {league_key} to Supabase")
+        logger.info(f"Upserted {len(rows)} historical matches for {league_key} to Supabase")
     except Exception as e:
         logger.error(f"Failed to save historical matches for {league_key} to Supabase: {e}")
 
