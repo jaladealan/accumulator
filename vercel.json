@@ -7,12 +7,12 @@
     "backend": {
       "root": "backend",
       "framework": "fastapi",
-      "entrypoint": "main.py"
-    }
-  },
-  "functions": {
-    "backend/main.py": {
-      "maxDuration": 60
+      "entrypoint": "main.py",
+      "functions": {
+        "main.py": {
+          "maxDuration": 60
+        }
+      }
     }
   },
   "rewrites": [
