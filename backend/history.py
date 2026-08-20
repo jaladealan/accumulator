@@ -48,13 +48,20 @@ async def fetch_finished_matches(
     calls out to respect that.
     """
     if seasons is None:
-        # Default to the current season only (not current + previous) —
-        # keeps a single /api/history/fit call well under Vercel's
-        # function time limit even on the Hobby plan's 60s cap. Pass
-        # seasons explicitly (or call per-league via ?leagues=EPL) if you
-        # want more history and can tolerate a longer/split request.
-        this_year = datetime.now(timezone.utc).year
-        seasons = [this_year]
+        # Default to the last FULLY COMPLETED season, not the current
+        # one — early in a new season (e.g. calling this in August,
+        # right after a season starts) there are ~0 FINISHED matches
+        # yet, which silently produced empty fits (fetched 0 matches ->
+        # below the 30-match threshold -> nothing fit, nothing saved).
+        # A football season starting in year S runs S (Aug) -> S+1 (May).
+        # So: if we're in the back half of the year (Jul-Dec), the most
+        # recently *completed* season started last year. If we're in
+        # the front half (Jan-Jun), the current season (started the
+        # previous year) is likely still wrapping up, so the safely
+        # complete one started two years ago.
+        now = datetime.now(timezone.utc)
+        last_completed_start = now.year - 1 if now.month >= 7 else now.year - 2
+        seasons = [last_completed_start]
 
     headers = {"X-Auth-Token": api_key}
     all_matches: list[dict] = []
